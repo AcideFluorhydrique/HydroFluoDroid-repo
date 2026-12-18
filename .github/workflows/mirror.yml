@@ -1,0 +1,107 @@
+name: Mirror HydroFluoDroid
+
+# Copies the HydroFluoDroid F-Droid repository, as published at
+# https://acidefluorhydrique.github.io/HydroFluoDroid/repo, to this
+# repository's GitHub Pages site under fdroid/repo, so that it can be served
+# from a custom domain. Nothing is committed: the files are downloaded,
+# checked against the SHA-256 list the main site publishes, and deployed.
+#
+# The index is signed with HydroFluoDroid's key, so this copy needs no key of
+# its own, and clients accept it only if it is unchanged.
+#
+# Runs every hour, when HydroFluoDroid says it has published
+# (repository_dispatch "published"), and by hand. On the schedule it copies
+# only when the main site is newer than this one.
+
+on:
+  schedule:
+    - cron: '41 * * * *'
+  repository_dispatch:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  SOURCE: https://acidefluorhydrique.github.io/HydroFluoDroid
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.check.outputs.changed }}
+    steps:
+      - name: Find this site's address
+        id: pages
+        uses: actions/configure-pages@v5
+
+      - name: Compare with the main site
+        id: check
+        env:
+          MIRROR: ${{ steps.pages.outputs.base_url }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          bust="t=$(date +%s)"
+          src=$(curl -fsSL "$SOURCE/repo/entry.json?$bust" | jq -r .timestamp)
+          mine=$(curl -fsSL "$MIRROR/fdroid/repo/entry.json?$bust" | jq -r .timestamp) || true
+          [[ "$mine" =~ ^[0-9]+$ ]] || mine=0
+          echo "main site: $src, this mirror: $mine"
+          if [ "$EVENT" = schedule ] && [ "$src" -le "$mine" ]; then
+            echo changed=false >> "$GITHUB_OUTPUT"
+          else
+            echo changed=true >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Copy the main site
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          bust="t=$(date +%s)"
+          curl -fsSL "$SOURCE/files.txt?$bust" -o files.txt
+          # Only the repository itself; this site has its own front page.
+          grep -E '^[0-9a-f]{64}  repo/' files.txt > repo-files.txt
+          echo "$(wc -l < repo-files.txt) files"
+          mkdir -p site/fdroid
+          while read -r sum path; do
+            url=$(printf '%s' "$path" | jq -sRr @uri | sed 's#%2F#/#g')
+            mkdir -p "site/fdroid/$(dirname "$path")"
+            curl -fsSL --retry 3 "$SOURCE/$url?$bust" -o "site/fdroid/$path"
+          done < repo-files.txt
+          # A file served from before the main site's last deployment fails
+          # here, and the next run tries again.
+          (cd site/fdroid && sha256sum --quiet --strict -c ../../repo-files.txt)
+          touch site/.nojekyll
+          cat > site/index.html <<'EOF'
+          <!DOCTYPE html>
+          <meta charset="utf-8">
+          <title>HydroFluoDroid</title>
+          <meta http-equiv="refresh" content="0; url=fdroid/repo/">
+          <a href="fdroid/repo/">HydroFluoDroid F-Droid repository</a>
+          EOF
+          du -sh site
+
+      - name: Upload the site
+        if: steps.check.outputs.changed == 'true'
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    if: needs.build.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}fdroid/repo/
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deploy
+        uses: actions/deploy-pages@v4
